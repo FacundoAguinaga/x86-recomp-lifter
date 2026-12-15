@@ -123,6 +123,10 @@ class Instruction:
     op_str: str
     bytes: bytes
     operands: list = None  # Capstone operand list
+    # Catalog-only mode fills these from op_str instead of building
+    # `operands` (see _imm_operands_from_text). Normal mode leaves them None.
+    branch_target: int = None
+    imm_values: list = None
 
     @property
     def is_call(self) -> bool:
@@ -158,7 +162,8 @@ class Instruction:
             op = self.operands[0]
             if op.type == X86_OP_IMM:
                 return op.imm & 0xFFFFFFFF
-        return None
+            return None
+        return self.branch_target
 
     def get_mem_operand(self) -> Optional[tuple]:
         """Get memory operand details (base_reg, index_reg, scale, disp)."""
@@ -215,11 +220,13 @@ class Function:
         return sum(len(b.instructions) for b in self.blocks.values())
 
 
-def table_entries(read, table, is_code, limit=256):
+def table_entries(read, table, is_code, limit=4096):
     """The code addresses in a jump table at `table`, read with read(va, n).
 
     Stop at the first entry that is not a code address -- that is where the
-    table ends. Shared by recursive descent and by the interior walk in
+    table ends. The limit is a safety net, not the table length: Arkham
+    Asylum's decompressor switch (0x1801328, bound `> 0x2ff`) has 768 arms,
+    and a 256 cap dropped the ones past it into an unresolved dispatch. Shared by recursive descent and by the interior walk in
     drop_mid_instruction_entries, which must reach the same switch arms.
     """
     out = []
@@ -251,6 +258,62 @@ def table_entries(read, table, is_code, limit=256):
 # `jmp dword ptr [idx*4 + table]`; with a base register the disp is not the table
 _TABLE_JMP = re.compile(r"dword ptr \[\w+\*4 \+ (0x[0-9a-f]+)\]$")
 
+# Operand detail is only needed for three things when exporting a catalog:
+# a direct branch/call target, an immediate that may name a function (the
+# callback harvest), and the base/index/disp of an indirect `jmp`. Capstone
+# renders all three in `op_str`, and building `insn.operands` for every
+# instruction -- plus converting it to Python objects -- costs about 4x the
+# whole decode. The helpers below read the same facts from the text. They are
+# exact for 32-bit Intel syntax: `op_str` separates operands with ", " and
+# wraps a memory operand in "[...]", so an immediate is any comma-part with no
+# bracket. Direct branch targets print as `0x...` (a code address is far above
+# the decimal/hex threshold).
+_MEM_PREFIXES = ("byte ptr", "word ptr", "dword ptr", "qword ptr",
+                 "xmmword ptr", "tbyte ptr")
+
+
+def _operand_texts(op_str):
+    """`op_str` split at top-level commas (brackets do not nest on x86)."""
+    parts, cur, depth = [], [], 0
+    for ch in op_str:
+        if ch == '[':
+            depth += 1
+        elif ch == ']':
+            depth -= 1
+        if ch == ',' and depth == 0:
+            parts.append("".join(cur).strip())
+            cur = []
+        else:
+            cur.append(ch)
+    if cur:
+        parts.append("".join(cur).strip())
+    return parts
+
+
+def _imm_operands_from_text(op_str):
+    """Immediate values in `op_str`, in order. Memory displacements excluded."""
+    out = []
+    for p in _operand_texts(op_str):
+        if not p or "[" in p or p.startswith(_MEM_PREFIXES):
+            continue
+        if p.startswith("0x"):
+            try:
+                out.append(int(p, 16) & 0xFFFFFFFF)
+            except ValueError:
+                pass
+    return out
+
+
+def _branch_target_from_text(op_str):
+    """The direct target of `jmp`/`jcc`/`call`, or None when indirect."""
+    p = op_str.strip()
+    if p.startswith("0x"):
+        try:
+            return int(p, 16) & 0xFFFFFFFF
+        except ValueError:
+            pass
+    return None
+
 
 # Bytes decoded per linear scan inside a function. Straight-line code longer
 # than this continues from a new leader at the window's end (disassemble_function).
@@ -258,17 +321,25 @@ SCAN_WINDOW = 8192
 
 
 class Disassembler:
-    def __init__(self, pe_data: bytes, image_base: int, sections: list):
+    def __init__(self, pe_data: bytes, image_base: int, sections: list,
+                 catalog_only: bool = False):
         """
         pe_data: raw bytes of the PE file
         image_base: PE image base address
         sections: list of Section objects from pe_analyze
+
+        `catalog_only` drops capstone operand detail from the hot decode and
+        reconstructs the few facts find_functions needs from `op_str`. It is
+        for a caller that exports a catalog and never lifts in process; the
+        output is the same, the decode is ~4x faster.
         """
         self.pe_data = pe_data
         self.image_base = image_base
         self.sections = sections
+        self.catalog_only = catalog_only
         self.md = Cs(CS_ARCH_X86, CS_MODE_32)
-        self.md.detail = True
+        self.md.detail = not catalog_only
+        self._detail_md = None
 
         # A second decoder with detail OFF, for probes_as_function_body. The
         # probe wants mnemonics and sizes and nothing else; building capstone
@@ -465,6 +536,26 @@ class Disassembler:
         if data is None:
             return
 
+        if self.catalog_only:
+            for insn in decode(self.md, data, va):
+                op_str = insn.op_str
+                mnemonic = insn.mnemonic
+                branch = (mnemonic in CALLS or mnemonic in UNCOND_JUMPS
+                          or mnemonic in COND_JUMPS)
+                yield Instruction(
+                    address=insn.address,
+                    size=insn.size,
+                    mnemonic=mnemonic,
+                    op_str=op_str,
+                    bytes=bytes(insn.bytes),
+                    operands=None,
+                    branch_target=(_branch_target_from_text(op_str)
+                                   if branch else None),
+                    imm_values=(_imm_operands_from_text(op_str)
+                                if not branch and "0x" in op_str else None),
+                )
+            return
+
         for insn in decode(self.md, data, va):
             yield Instruction(
                 address=insn.address,
@@ -475,7 +566,7 @@ class Disassembler:
                 operands=list(insn.operands) if insn.operands else [],
             )
 
-    def jump_table_targets(self, insn, limit: int = 256) -> list:
+    def jump_table_targets(self, insn, limit: int = 4096) -> list:
         """Entries of the jump table an indirect `jmp` dispatches through.
 
         MSVC puts the table in .text beside the function. Nothing names the arms
@@ -484,8 +575,21 @@ class Disassembler:
         is not a code address -- that is where the table ends.
         """
         if not insn.operands:
-            return []
-        op = insn.operands[0]
+            if not self.catalog_only:
+                return []
+            code = self.read_bytes(insn.address, insn.size)
+            if not code:
+                return []
+            if self._detail_md is None:
+                self._detail_md = Cs(CS_ARCH_X86, CS_MODE_32)
+                self._detail_md.detail = True
+            decoded = next(iter(self._detail_md.disasm(code, insn.address, count=1)), None)
+            if decoded is None:
+                return []
+            operands = decoded.operands
+        else:
+            operands = insn.operands
+        op = operands[0]
         if op.type != X86_OP_MEM or op.mem.scale != 4 or not op.mem.index:
             return []
         return table_entries(self.read_bytes, op.mem.disp & 0xFFFFFFFF,
@@ -745,7 +849,8 @@ class Disassembler:
         return found
 
     def find_functions(self, code_start: int, code_end: int, iat_map: dict = None,
-                       seeds=(), release_operands: bool = False) -> dict:
+                       seeds=(), release_operands: bool = False,
+                       catalog_only: bool = False) -> dict:
         """
         Find all functions in the code section.
         Uses call target analysis + common prologue patterns.
@@ -762,6 +867,8 @@ class Disassembler:
 
         Returns dict of addr -> Function.
         """
+        self.catalog_only = catalog_only
+        self.md.detail = not catalog_only
         print(f"[*] Scanning for call targets in 0x{code_start:08X}-0x{code_end:08X}...")
         call_targets = self.find_branch_targets(code_start, code_end)
         print(f"[*] Found {len(call_targets)} potential call targets")
@@ -906,12 +1013,16 @@ class Disassembler:
                   own_lo, own_hi = (min(own), max(own)) if own else (0, 0)
                   for b in func.blocks.values():
                       for ins in b.instructions:
-                          if ins.is_call or ins.is_jump or not ins.operands:
+                          if ins.is_call or ins.is_jump:
                               continue
-                          for op in ins.operands:
-                              if op.type != X86_OP_IMM:
+                          if self.catalog_only:
+                              targets = ins.imm_values or ()
+                          else:
+                              if not ins.operands:
                                   continue
-                              tgt = op.imm & 0xFFFFFFFF
+                              targets = [op.imm & 0xFFFFFFFF for op in ins.operands
+                                         if op.type == X86_OP_IMM]
+                          for tgt in targets:
                               if tgt in queued or tgt in functions:
                                   continue
                               if not self.is_code_address(tgt):
@@ -1023,7 +1134,8 @@ class Disassembler:
         added = set()
         close_dispatch_targets(lambda va, n: self.read_bytes(va, n), sizes,
                                code_start, code_end, aliases=added,
-                               inside=lambda va: interior[va - code_start] == 1)
+                               inside=lambda va: interior[va - code_start] == 1,
+                               detail_free=catalog_only)
         for t in sorted(added):
             f = _add_func(t, "alias")
             if f is not None:
@@ -1327,7 +1439,8 @@ def drop_mid_instruction_entries(read_va, functions, code_start, code_end,
 
 
 def close_dispatch_targets(read_va, functions, code_start, code_end,
-                           aliases=None, max_rounds=3, verbose=True, inside=None):
+                           aliases=None, max_rounds=3, verbose=True, inside=None,
+                           detail_free=False):
     """Make every direct branch target dispatchable.
 
     The lifter turns a `jcc`/`jmp`/`call` into a `goto` when the target is
@@ -1355,7 +1468,7 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
     from capstone import Cs, CS_ARCH_X86, CS_MODE_32
     import bisect
     md = Cs(CS_ARCH_X86, CS_MODE_32)
-    md.detail = True
+    md.detail = not detail_free
     BRANCH = ("jmp", "call", "je", "jne", "jz", "jnz", "ja", "jae", "jb", "jbe",
               "jg", "jge", "jl", "jle", "js", "jns", "jo", "jno", "jp", "jnp",
               "jcxz", "jecxz", "loop", "loope", "loopz", "loopne", "loopnz")
@@ -1382,6 +1495,17 @@ def close_dispatch_targets(read_va, functions, code_start, code_end,
                                            lambda v: code_start <= v < code_end):
                         if not (addr <= t < end or t in functions or (inside and inside(t))):
                             wanted.add(t)
+                if detail_free:
+                    t = _branch_target_from_text(ins.op_str)
+                    if t is None:
+                        continue
+                    # Inside this extent the lifter emits a goto, and an
+                    # address that is already an entry is already dispatchable.
+                    if addr <= t < end or t in functions:
+                        continue
+                    if code_start <= t < code_end and not (inside and inside(t)):
+                        wanted.add(t)
+                    continue
                 for op in ins.operands:
                     if op.type != X86_OP_IMM:
                         continue
@@ -1889,6 +2013,11 @@ def main(argv=None):
                                       "analysis is recomputed from the exe regardless")
     ap.add_argument("--full", action="store_true",
                     help="Include per-instruction detail in the JSON (large output)")
+    ap.add_argument("--catalog-only", action="store_true",
+                    help="Skip capstone operand detail and read branch targets, "
+                         "callback immediates and switch tables from op_str. "
+                         "Same catalog as a detail run, about 4x faster; for a "
+                         "CLI export that never lifts in process.")
     ap.add_argument("--min-size", type=int, default=0,
                     help="Drop recovered functions smaller than N bytes from the catalog")
     ap.add_argument("--seed-functions", metavar="FILE",
@@ -1953,12 +2082,14 @@ def main(argv=None):
             seeds.add(int(e, 0) if isinstance(e, str) else e)
         print(f"[*] {len(doc)} seeds from {args.seed_functions}")
 
-    dis = Disassembler(pe_data, info.image_base, info.sections)
+    dis = Disassembler(pe_data, info.image_base, info.sections,
+                       catalog_only=args.catalog_only)
     # This CLI exports a catalog and never lifts, so it is the caller that can
     # afford to let the operand lists go -- which is where the memory went on a
     # multi-megabyte image.
     functions = dis.find_functions(info.code_start, info.code_end, iat,
-                                   seeds=seeds, release_operands=True)
+                                   seeds=seeds, release_operands=True,
+                                   catalog_only=args.catalog_only)
 
     funcs = [f for f in functions.values() if f.size >= args.min_size]
     funcs.sort(key=lambda x: x.address)

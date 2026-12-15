@@ -198,7 +198,7 @@ class BoundedDisassembler(Disassembler):
             targets.append(target)
         return targets
 
-    def jump_table_targets(self, instruction, limit=256):
+    def jump_table_targets(self, instruction, limit=4096):
         for operand in instruction.operands or ():
             if operand.type != X86_OP_MEM:
                 continue
